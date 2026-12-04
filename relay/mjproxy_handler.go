@@ -125,8 +125,10 @@ func RelayMidjourneyNotify(c *gin.Context) *dto.MidjourneyResponse {
 	midjourneyTask.StartTime = midjRequest.StartTime
 	midjourneyTask.FinishTime = midjRequest.FinishTime
 	midjourneyTask.ImageUrl = midjRequest.ImageUrl
-	imageUrlsStr, _ := common.Marshal(midjRequest.ImageUrls)
-	midjourneyTask.ImageUrls = string(imageUrlsStr)
+	if len(midjRequest.ImageUrls) > 0 {
+		imageUrlsStr, _ := common.Marshal(midjRequest.ImageUrls)
+		midjourneyTask.ImageUrls = string(imageUrlsStr)
+	}
 	midjourneyTask.VideoUrl = midjRequest.VideoUrl
 	videoUrlsStr, _ := common.Marshal(midjRequest.VideoUrls)
 	midjourneyTask.VideoUrls = string(videoUrlsStr)

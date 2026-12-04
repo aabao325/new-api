@@ -21,6 +21,7 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(channelBalanceHandler{})
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
+	service.RegisterSystemTaskHandler(midjourneyImageUrlsBackfillHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
 }
@@ -178,6 +179,26 @@ func (midjourneyPollHandler) NewPayload() any { return nil }
 
 func (midjourneyPollHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	summary := runMidjourneyTaskUpdateOnce(ctx, service.NewSystemTaskProgressReporter(task, runnerID))
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
+}
+
+// midjourneyImageUrlsBackfillHandler refills image_urls for historical
+// Midjourney tasks. It is not scheduled: an administrator enqueues one run on
+// demand, and the framework gives it the same lease and run history as any other
+// background job.
+type midjourneyImageUrlsBackfillHandler struct{}
+
+func (midjourneyImageUrlsBackfillHandler) Type() string {
+	return model.SystemTaskTypeMidjourneyBackfill
+}
+
+func (midjourneyImageUrlsBackfillHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	payload := midjourneyImageUrlsBackfillPayload{}
+	if err := task.DecodePayload(&payload); err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	summary := runMidjourneyImageUrlsBackfillOnce(ctx, payload, service.NewSystemTaskProgressReporter(task, runnerID))
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
 }
 

@@ -148,6 +148,38 @@ func GetByMJIds(userId int, mjIds []string) []*Midjourney {
 	return mj
 }
 
+// GetTasksMissingImageUrls returns one keyset page (id > afterId, ascending) of
+// tasks whose image_urls column was never filled. channelID and
+// sinceSubmitTime are optional filters, with 0 meaning "no filter".
+func GetTasksMissingImageUrls(afterId int, limit int, channelID int, sinceSubmitTime int64) []*Midjourney {
+	var tasks []*Midjourney
+	query := DB.Where("image_urls = ?", "").Where("mj_id <> ?", "").Where("id > ?", afterId)
+	if channelID != 0 {
+		query = query.Where("channel_id = ?", channelID)
+	}
+	if sinceSubmitTime > 0 {
+		query = query.Where("submit_time >= ?", sinceSubmitTime)
+	}
+	if err := query.Order("id asc").Limit(limit).Find(&tasks).Error; err != nil {
+		return nil
+	}
+	return tasks
+}
+
+// CountTasksMissingImageUrls counts the tasks a backfill run would scan.
+func CountTasksMissingImageUrls(channelID int, sinceSubmitTime int64) int64 {
+	var total int64
+	query := DB.Model(&Midjourney{}).Where("image_urls = ?", "").Where("mj_id <> ?", "")
+	if channelID != 0 {
+		query = query.Where("channel_id = ?", channelID)
+	}
+	if sinceSubmitTime > 0 {
+		query = query.Where("submit_time >= ?", sinceSubmitTime)
+	}
+	_ = query.Count(&total).Error
+	return total
+}
+
 func GetMjByuId(id int) *Midjourney {
 	var mj *Midjourney
 	var err error

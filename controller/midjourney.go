@@ -163,6 +163,13 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 				responseItem.FailReason = "Upstream task timed out (over 1 hour)"
 				responseItem.Status = "FAILURE"
 			}
+			// 部分上游只在单任务接口返回 imageUrls，列表响应里没有；任务成功且
+			// 入库值仍为空时补查一次，避免新任务的查询结果一直是 null。
+			if responseItem.Status == "SUCCESS" && len(responseItem.ImageUrls) == 0 && task.ImageUrls == "" {
+				if fetched, err := fetchMidjourneyTask(ctx, midjourneyChannel, responseItem.MjId); err == nil {
+					responseItem.ImageUrls = fetched.ImageUrls
+				}
+			}
 			if !checkMjTaskNeedUpdate(task, responseItem) {
 				continue
 			}
@@ -188,17 +195,15 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 			// 映射 VideoUrl
 			task.VideoUrl = responseItem.VideoUrl
 
-			// 映射 ImageUrls - 将数组序列化为 JSON 字符串
+			// 映射 ImageUrls - 将数组序列化为 JSON 字符串。上游没给值时保留已存的值，
+			// 避免通知/轮询用空值覆盖回填过的结果。
 			if len(responseItem.ImageUrls) > 0 {
 				imageUrlsStr, err := common.Marshal(responseItem.ImageUrls)
 				if err != nil {
 					logger.LogError(ctx, common.LogText("failed to serialize ImageUrls: %v", err))
-					task.ImageUrls = "[]" // 失败时设置为空数组
 				} else {
 					task.ImageUrls = string(imageUrlsStr)
 				}
-			} else {
-				task.ImageUrls = "" // 空值时清空字段
 			}
 
 			// 映射 VideoUrls - 将数组序列化为 JSON 字符串
@@ -283,9 +288,6 @@ func checkMjTaskNeedUpdate(oldTask *model.Midjourney, newTask dto.MidjourneyDto)
 		if oldTask.ImageUrls != string(newImageUrlsStr) {
 			return true
 		}
-	} else if oldTask.ImageUrls != "" {
-		// 如果新数据没有 ImageUrls 但旧数据有，需要更新（清空）
-		return true
 	}
 	// 检查 VideoUrls 是否需要更新
 	if newTask.VideoUrls != nil && len(newTask.VideoUrls) > 0 {
@@ -299,6 +301,165 @@ func checkMjTaskNeedUpdate(oldTask *model.Midjourney, newTask dto.MidjourneyDto)
 	}
 
 	return false
+}
+
+// midjourneyImageUrlsBackfillPayload narrows one backfill run. ChannelID and
+// SinceSubmitTime are optional; zero means no filter.
+type midjourneyImageUrlsBackfillPayload struct {
+	ChannelID       int   `json:"channel_id,omitempty"`
+	SinceSubmitTime int64 `json:"since_submit_time,omitempty"`
+}
+
+// midjourneyImageUrlsBackfillSummary is recorded as the system task result.
+type midjourneyImageUrlsBackfillSummary struct {
+	Scanned  int `json:"scanned"`
+	Updated  int `json:"updated"`
+	Failed   int `json:"failed"`
+	Channels int `json:"channels"`
+}
+
+const (
+	midjourneyBackfillPageSize = 200
+	midjourneyTaskFetchTimeout = 15 * time.Second
+)
+
+// fetchMidjourneyTask reads one task through the channel's upstream
+// /mj/task/{id}/fetch endpoint. Some upstreams only carry imageUrls there, not
+// on the batch list response the poller uses.
+func fetchMidjourneyTask(ctx context.Context, channel *model.Channel, mjId string) (dto.MidjourneyDto, error) {
+	var task dto.MidjourneyDto
+	if channel.BaseURL == nil {
+		return task, fmt.Errorf("channel #%d has no base url", channel.Id)
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, midjourneyTaskFetchTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, fmt.Sprintf("%s/mj/task/%s/fetch", *channel.BaseURL, mjId), nil)
+	if err != nil {
+		return task, err
+	}
+	req.Header.Set("mj-api-secret", channel.Key)
+	resp, err := service.GetHttpClient().Do(req)
+	if err != nil {
+		return task, err
+	}
+	responseBody, readErr := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if readErr != nil {
+		return task, readErr
+	}
+	if resp.StatusCode != http.StatusOK {
+		return task, fmt.Errorf("upstream returned status %d", resp.StatusCode)
+	}
+	if err := common.Unmarshal(responseBody, &task); err != nil {
+		return task, err
+	}
+	return task, nil
+}
+
+// runMidjourneyImageUrlsBackfillOnce re-reads historical Midjourney tasks from
+// their upstream and stores imageUrls for the ones recorded before the gateway
+// saved that field. Each task is queried through /mj/task/{id}/fetch because
+// some upstreams only carry imageUrls on the single-task endpoint, not on the
+// batch list response the poller uses. Tasks are paged by id so a long history
+// need not fit in memory, and only non-empty results are written back.
+func runMidjourneyImageUrlsBackfillOnce(ctx context.Context, payload midjourneyImageUrlsBackfillPayload, report func(processed, total int)) midjourneyImageUrlsBackfillSummary {
+	summary := midjourneyImageUrlsBackfillSummary{}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	total := int(model.CountTasksMissingImageUrls(payload.ChannelID, payload.SinceSubmitTime))
+	if total == 0 {
+		return summary
+	}
+	logger.LogInfo(ctx, common.LogText("midjourney image urls backfill started: %d tasks", total))
+
+	processed := 0
+	afterId := 0
+	for ctx.Err() == nil {
+		tasks := model.GetTasksMissingImageUrls(afterId, midjourneyBackfillPageSize, payload.ChannelID, payload.SinceSubmitTime)
+		if len(tasks) == 0 {
+			break
+		}
+		afterId = tasks[len(tasks)-1].Id
+		summary.Scanned += len(tasks)
+
+		for _, task := range tasks {
+			if ctx.Err() != nil {
+				return summary
+			}
+			channel, err := model.CacheGetChannel(task.ChannelId)
+			if err != nil || channel.BaseURL == nil {
+				logger.LogError(ctx, common.LogText("midjourney image urls backfill: channel #%d unavailable: %v", task.ChannelId, err))
+				summary.Failed++
+				continue
+			}
+			item, err := fetchMidjourneyTask(ctx, channel, task.MjId)
+			if err != nil {
+				logger.LogError(ctx, common.LogText("midjourney image urls backfill: task %s fetch failed: %v", task.MjId, err))
+				summary.Failed++
+				continue
+			}
+			if len(item.ImageUrls) == 0 {
+				continue
+			}
+			imageUrlsStr, err := common.Marshal(item.ImageUrls)
+			if err != nil {
+				summary.Failed++
+				continue
+			}
+			if err := model.MjBulkUpdateByTaskIds([]int{task.Id}, map[string]any{"image_urls": string(imageUrlsStr)}); err != nil {
+				logger.LogError(ctx, common.LogText("midjourney image urls backfill: update task %d failed: %v", task.Id, err))
+				summary.Failed++
+				continue
+			}
+			summary.Updated++
+		}
+		processed += len(tasks)
+		if report != nil {
+			report(processed, total)
+		}
+	}
+	if report != nil && ctx.Err() == nil {
+		report(total, total)
+	}
+	return summary
+}
+
+// CreateMidjourneyImageUrlsBackfillTask enqueues a one-off run that asks each
+// upstream for historical tasks whose image_urls was never stored.
+func CreateMidjourneyImageUrlsBackfillTask(c *gin.Context) {
+	payload := midjourneyImageUrlsBackfillPayload{}
+	if c.Request.ContentLength > 0 {
+		if err := common.DecodeJson(c.Request.Body, &payload); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	task, created, err := service.EnqueueSystemTask(model.SystemTaskTypeMidjourneyBackfill, payload)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !created {
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("A Midjourney image URLs backfill task is already running or queued"), gin.H{"data": gin.H{
+			"task_id": task.TaskID,
+			"status":  task.Status,
+		}})
+		return
+	}
+	recordManageAudit(c, "midjourney.image_urls_backfill", map[string]any{
+		"task_id":           task.TaskID,
+		"channel_id":        payload.ChannelID,
+		"since_submit_time": payload.SinceSubmitTime,
+	})
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data": gin.H{
+			"task_id": task.TaskID,
+			"status":  task.Status,
+		},
+	})
 }
 
 func GetAllMidjourney(c *gin.Context) {
