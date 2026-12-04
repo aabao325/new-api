@@ -57,6 +57,7 @@ type MidjourneyDto struct {
 	StartTime   int64       `json:"startTime"`
 	FinishTime  int64       `json:"finishTime"`
 	ImageUrl    string      `json:"imageUrl"`
+	ImageUrls   []ImgUrls   `json:"imageUrls"`
 	VideoUrl    string      `json:"videoUrl"`
 	VideoUrls   []ImgUrls   `json:"videoUrls"`
 	Status      string      `json:"status"`

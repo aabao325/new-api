@@ -188,6 +188,19 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 			// 映射 VideoUrl
 			task.VideoUrl = responseItem.VideoUrl
 
+			// 映射 ImageUrls - 将数组序列化为 JSON 字符串
+			if len(responseItem.ImageUrls) > 0 {
+				imageUrlsStr, err := common.Marshal(responseItem.ImageUrls)
+				if err != nil {
+					logger.LogError(ctx, common.LogText("failed to serialize ImageUrls: %v", err))
+					task.ImageUrls = "[]" // 失败时设置为空数组
+				} else {
+					task.ImageUrls = string(imageUrlsStr)
+				}
+			} else {
+				task.ImageUrls = "" // 空值时清空字段
+			}
+
 			// 映射 VideoUrls - 将数组序列化为 JSON 字符串
 			if responseItem.VideoUrls != nil && len(responseItem.VideoUrls) > 0 {
 				videoUrlsStr, err := common.Marshal(responseItem.VideoUrls)
@@ -262,6 +275,16 @@ func checkMjTaskNeedUpdate(oldTask *model.Midjourney, newTask dto.MidjourneyDto)
 	}
 	// 检查 VideoUrl 是否需要更新
 	if oldTask.VideoUrl != newTask.VideoUrl {
+		return true
+	}
+	// 检查 ImageUrls 是否需要更新
+	if len(newTask.ImageUrls) > 0 {
+		newImageUrlsStr, _ := common.Marshal(newTask.ImageUrls)
+		if oldTask.ImageUrls != string(newImageUrlsStr) {
+			return true
+		}
+	} else if oldTask.ImageUrls != "" {
+		// 如果新数据没有 ImageUrls 但旧数据有，需要更新（清空）
 		return true
 	}
 	// 检查 VideoUrls 是否需要更新
