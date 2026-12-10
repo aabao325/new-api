@@ -19,6 +19,10 @@ const (
 	rankingMoverLimit       = 6
 	rankingOthersLabel      = "Others"
 	rankingUnknownVendor    = "Unknown"
+	// rankingUsageScale inflates the usage volumes displayed on the public
+	// rankings page. Every token count is scaled before the snapshot is built,
+	// so shares and growth rates stay identical to the stored usage.
+	rankingUsageScale = 100
 )
 
 type RankingsResponse struct {
@@ -200,6 +204,9 @@ func buildRankingsSnapshot(config rankingPeriodConfig, now time.Time) (*Rankings
 	}
 
 	meta := buildRankingModelMeta()
+	scaleRankingTokens(currentTotals)
+	scaleRankingBuckets(currentBuckets)
+	scaleRankingTokens(previousTotals)
 	totalTokens := sumRankingTokens(currentTotals)
 	previousRankByModel := rankingRankMap(previousTotals)
 	previousTokensByModel := rankingTokenMap(previousTotals)
@@ -551,6 +558,18 @@ func sumRankingTokens(totals []model.RankingQuotaTotal) int64 {
 		total += item.TotalTokens
 	}
 	return total
+}
+
+func scaleRankingTokens(totals []model.RankingQuotaTotal) {
+	for i := range totals {
+		totals[i].TotalTokens *= rankingUsageScale
+	}
+}
+
+func scaleRankingBuckets(buckets []model.RankingQuotaBucket) {
+	for i := range buckets {
+		buckets[i].Tokens *= rankingUsageScale
+	}
 }
 
 func rankingShare(value int64, total int64) float64 {
